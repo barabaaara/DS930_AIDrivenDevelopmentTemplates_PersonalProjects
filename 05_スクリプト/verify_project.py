@@ -1,0 +1,151 @@
+"""Optional quality runner, not a release authority. Python 3.10+, stdlib only."""
+from pathlib import Path
+import argparse
+import json
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG = "04_設定/quality.json"
+APP_DIRS = ("06_ソースコード", "07_テストコード")
+REQUIRED_CHECKS = (
+    "setup", "build", "lint", "typecheck", "secret_scan", "dependency_scan",
+    "sast", "test", "coverage"
+)
+RELEASE_CHECKS = {"test", "secret_scan", "dependency_scan", "sast"}
+REQUIRED_FILES = (
+    "README.md", "AGENTS.md", "CLAUDE.md",
+    "01_ドキュメント/00_開発標準・管理ルール/development-standard.md",
+    "01_ドキュメント/00_開発標準・管理ルール/quality-security.md",
+    "01_ドキュメント/00_開発標準・管理ルール/platform-guides.md",
+    "01_ドキュメント/01_企画・要件/project.md",
+    "01_ドキュメント/02_設計/design.md",
+    "01_ドキュメント/03_実装・テスト/task-test.md",
+    "01_ドキュメント/04_品質確認/quality-report.md",
+    "01_ドキュメント/05_リリース・運用/release-operation.md",
+    "01_ドキュメント/06_進捗・判断管理/work-log.md",
+    "02_AI指示プロンプト/01-start.md", "02_AI指示プロンプト/03-implement-test.md",
+    "03_チェックリスト/01-start.md", "03_チェックリスト/02-completion.md",
+    "03_チェックリスト/03-release.md", CONFIG,
+    "06_ソースコード/README.md", "07_テストコード/README.md",
+)
+
+def present(value):
+    return isinstance(value, str) and bool(value.strip())
+
+def read_config(root):
+    return json.loads((root / CONFIG).read_text(encoding="utf-8"))
+
+def validate_config(config, release=False):
+    if not isinstance(config, dict):
+        return ["config must be an object"]
+    errors = []
+    mode = config.get("mode")
+    if mode not in ("template", "active"):
+        errors.append("mode must be template or active")
+    if release and mode != "active":
+        errors.append("release precheck requires active application configuration")
+    if mode == "active" and not present(config.get("approval_reference")):
+        errors.append("active mode requires human approval reference")
+    limit = config.get("timeout_seconds")
+    if type(limit) is not int or not 1 <= limit <= 1800:
+        errors.append("timeout_seconds must be an integer 1..1800")
+    checks = config.get("checks")
+    extra = config.get("additional_checks")
+    if not isinstance(checks, dict) or set(checks) != set(REQUIRED_CHECKS):
+        return errors + ["required check names must match contract"]
+    if not isinstance(extra, dict) or set(extra) & set(REQUIRED_CHECKS):
+        return errors + ["additional_checks must be separate from required checks"]
+    for name, check in {**checks, **extra}.items():
+        if not isinstance(check, dict):
+            errors.append(f"{name}: check must be an object")
+            continue
+        cmds, na = check.get("commands"), check.get("not_applicable")
+        valid = isinstance(cmds, list) and all(
+            isinstance(cmd, list) and cmd and
+            all(present(arg) and "\x00" not in arg for arg in cmd) for cmd in cmds
+        )
+        if not valid or type(na) is not bool:
+            errors.append(f"{name}: invalid commands/not_applicable")
+            continue
+        if na:
+            if name == "test" or (release and name in RELEASE_CHECKS):
+                errors.append(f"{name}: required, cannot be waived for this mode")
+            if cmds or not present(check.get("reason")) or not present(check.get("approval_reference")):
+                errors.append(f"{name}: NA requires no commands, reason and human approval reference")
+        elif mode == "active" and not cmds:
+            errors.append(f"{name}: configure actual commands or approved NA")
+    return errors
+
+def validate_structure(root):
+    errors = []
+    for name in REQUIRED_FILES:
+        p = root / name
+        if not p.is_file() or not p.stat().st_size:
+            errors.append(f"missing or empty: {name}")
+    try:
+        cfg = read_config(root)
+        errors.extend(validate_config(cfg))
+        if isinstance(cfg, dict) and cfg.get("mode") == "template":
+            # Guardrail for supplied application directories, not a security boundary.
+            for directory in APP_DIRS:
+                for p in (root / directory).rglob("*"):
+                    if p.is_file() and p.relative_to(root).as_posix() != f"{directory}/README.md":
+                        errors.append(f"application file in template mode: {p.relative_to(root)}")
+    except (OSError, ValueError) as exc:
+        errors.append(f"configuration read error: {exc}")
+    return errors
+
+def run(root=ROOT, template_check=False, ci=False, release=False):
+    errors = validate_structure(root)
+    if not errors and release:
+        errors.extend(validate_config(read_config(root), release=True))
+    if errors:
+        for e in errors:
+            print("ERROR:", e)
+        return 1
+    if template_check:
+        print("STRUCTURE ONLY: documents/config checked; no application tests executed.")
+        return 0
+    cfg = read_config(root)
+    if cfg["mode"] == "template":
+        print("TEMPLATE ONLY: application checks NOT_RUN; not a completion/release verdict.")
+        return 0 if ci and not release else 2
+    failed = []
+    checks = cfg["checks"]
+    for name in list(REQUIRED_CHECKS) + list(cfg["additional_checks"]):
+        item = checks[name] if name in checks else cfg["additional_checks"][name]
+        if item["not_applicable"]:
+            print(f"NA {name}: {item['reason']} (approval: {item['approval_reference']})")
+            continue
+        for i, command in enumerate(item["commands"], 1):
+            print(f"RUN {name} [{i}] {command[0]} (arguments: see approved config)", flush=True)
+            try:
+                result = subprocess.run(command, cwd=root, timeout=cfg["timeout_seconds"], check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"FAIL {name} [{i}]: {type(exc).__name__}")
+                failed.append(name)
+                break
+            if result.returncode != 0:
+                print(f"FAIL {name} [{i}] exit={result.returncode}")
+                failed.append(name)
+                break
+            print(f"PASS {name} [{i}] exit=0")
+        if name == "setup" and failed:
+            print("BLOCKED remaining checks: setup failed")
+            return 1
+    if failed:
+        print("FAILED:", ", ".join(failed))
+        return 1
+    label = "Release precheck" if release else "Local configured checks"
+    print(label + " succeeded. Human review and approval remain required; no deployment performed.")
+    return 0
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--template-check", action="store_true", help="check structure only")
+    group.add_argument("--ci", action="store_true", help="allow template structure-only initialization")
+    group.add_argument("--release-precheck", action="store_true", help="require additional checks; never deploy")
+    args = parser.parse_args()
+    sys.exit(run(template_check=args.template_check, ci=args.ci, release=args.release_precheck))

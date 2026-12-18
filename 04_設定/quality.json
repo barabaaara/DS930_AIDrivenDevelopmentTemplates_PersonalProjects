@@ -1,0 +1,62 @@
+{
+  "mode": "template",
+  "approval_reference": "",
+  "timeout_seconds": 300,
+  "checks": {
+    "setup": {
+      "commands": [],
+      "not_applicable": false,
+      "reason": "",
+      "approval_reference": ""
+    },
+    "build": {
+      "commands": [],
+      "not_applicable": false,
+      "reason": "",
+      "approval_reference": ""
+    },
+    "lint": {
+      "commands": [],
+      "not_applicable": false,
+      "reason": "",
+      "approval_reference": ""
+    },
+    "typecheck": {
+      "commands": [],
+      "not_applicable": false,
+      "reason": "",
+      "approval_reference": ""
+    },
+    "test": {
+      "commands": [],
+      "not_applicable": false,
+      "reason": "",
+      "approval_reference": ""
+    },
+    "secret_scan": {
+      "commands": [],
+      "not_applicable": false,
+      "reason": "",
+      "approval_reference": ""
+    },
+    "dependency_scan": {
+      "commands": [],
+      "not_applicable": false,
+      "reason": "",
+      "approval_reference": ""
+    },
+    "sast": {
+      "commands": [],
+      "not_applicable": false,
+      "reason": "",
+      "approval_reference": ""
+    },
+    "coverage": {
+      "commands": [],
+      "not_applicable": false,
+      "reason": "",
+      "approval_reference": ""
+    }
+  },
+  "additional_checks": {}
+}

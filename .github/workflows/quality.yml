@@ -1,0 +1,22 @@
+name: Optional quality checks
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  local-quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout (read only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2; review approved version before use
+        with:
+          persist-credentials: false
+      - name: Check template contract
+        run: python3 "05_スクリプト/verify_project.py" --template-check
+      - name: Test template runner
+        run: python3 -m unittest discover -s "05_スクリプト" -p "test_*.py"
+      - name: Quality commands (template mode is structure only)
+        run: python3 "05_スクリプト/verify_project.py" --ci
