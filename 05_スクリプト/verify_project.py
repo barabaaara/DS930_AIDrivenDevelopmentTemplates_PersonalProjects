@@ -2,6 +2,8 @@
 from pathlib import Path
 import argparse
 import json
+import os
+import stat
 import subprocess
 import sys
 
@@ -12,7 +14,8 @@ REQUIRED_CHECKS = (
     "setup", "build", "lint", "typecheck", "secret_scan", "dependency_scan",
     "sast", "test", "coverage"
 )
-RELEASE_CHECKS = {"test", "secret_scan", "dependency_scan", "sast"}
+MINIMUM_CHECKS = {"test", "secret_scan", "sast"}
+RELEASE_CHECKS = MINIMUM_CHECKS | {"dependency_scan"}
 REQUIRED_FILES = (
     "README.md", "AGENTS.md", "CLAUDE.md",
     "01_ドキュメント/00_開発標準・管理ルール/development-standard.md",
@@ -69,7 +72,7 @@ def validate_config(config, release=False):
             errors.append(f"{name}: invalid commands/not_applicable")
             continue
         if na:
-            if name == "test" or (release and name in RELEASE_CHECKS):
+            if name in MINIMUM_CHECKS or (release and name in RELEASE_CHECKS):
                 errors.append(f"{name}: required, cannot be waived for this mode")
             if cmds or not present(check.get("reason")) or not present(check.get("approval_reference")):
                 errors.append(f"{name}: NA requires no commands, reason and human approval reference")
@@ -77,7 +80,58 @@ def validate_config(config, release=False):
             errors.append(f"{name}: configure actual commands or approved NA")
     return errors
 
-def validate_structure(root):
+# Only documentation and the shipped infrastructure may precede application checks.
+TEMPLATE_FILES = {
+    ".gitattributes", ".gitignore", "VERSION", ".githooks/pre-push",
+    ".github/CODEOWNERS", ".github/CODEOWNERS.example", ".github/workflows/quality.yml",
+    "04_設定/quality.json",
+    "05_スクリプト/verify_project.py", "05_スクリプト/test_verify_project.py",
+}
+DOCUMENT_TYPES = {".md", ".rst", ".adoc", ".csv", ".pdf", ".png", ".jpg", ".jpeg"}
+
+
+def fail_walk(error):
+    raise error
+
+
+def is_link(path):
+    info = path.lstat()
+    # Windows junctions are reparse points even on Python versions without is_junction().
+    return stat.S_ISLNK(info.st_mode) or bool(
+        os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def check_template_files(root):
+    errors = []
+    for folder, dirs, files in os.walk(root, onerror=fail_walk):
+        relative = Path(folder).relative_to(root)
+        if not relative.parts:
+            dirs[:] = [name for name in dirs if name != ".git"]
+            files = [name for name in files if name != ".git"]  # linked worktree
+        for name in list(dirs):
+            if is_link(Path(folder) / name):
+                errors.append(f"linked directory in template mode: {relative / name}")
+                dirs.remove(name)
+        for name in files:
+            path = relative / name
+            if is_link(root / path):
+                errors.append(f"linked file in template mode: {path}")
+                continue
+            if path.parts[0] in APP_DIRS:
+                if path.parts[1:] == ("README.md",):
+                    continue
+            elif path.as_posix() in TEMPLATE_FILES or path.suffix.lower() in DOCUMENT_TYPES:
+                continue
+            elif relative.name == "__pycache__" and path.suffix == ".pyc":
+                continue
+            errors.append(f"unexpected file in template mode: {path} (configure active checks first)")
+    return errors
+
+
+def inspect_repository(root, release=False):
+    """Return the checked configuration together with any structural or policy errors."""
+    cfg = None
     errors = []
     for name in REQUIRED_FILES:
         p = root / name
@@ -85,21 +139,20 @@ def validate_structure(root):
             errors.append(f"missing or empty: {name}")
     try:
         cfg = read_config(root)
-        errors.extend(validate_config(cfg))
+        errors.extend(validate_config(cfg, release=release))
         if isinstance(cfg, dict) and cfg.get("mode") == "template":
-            # Guardrail for supplied application directories, not a security boundary.
-            for directory in APP_DIRS:
-                for p in (root / directory).rglob("*"):
-                    if p.is_file() and p.relative_to(root).as_posix() != f"{directory}/README.md":
-                        errors.append(f"application file in template mode: {p.relative_to(root)}")
+            errors.extend(check_template_files(root))
     except (OSError, ValueError) as exc:
         errors.append(f"configuration read error: {exc}")
-    return errors
+    return cfg, errors
+
+
+def validate_structure(root):
+    return inspect_repository(root)[1]
+
 
 def run(root=ROOT, template_check=False, ci=False, release=False):
-    errors = validate_structure(root)
-    if not errors and release:
-        errors.extend(validate_config(read_config(root), release=True))
+    cfg, errors = inspect_repository(root, release=release)
     if errors:
         for e in errors:
             print("ERROR:", e)
@@ -107,7 +160,6 @@ def run(root=ROOT, template_check=False, ci=False, release=False):
     if template_check:
         print("STRUCTURE ONLY: documents/config checked; no application tests executed.")
         return 0
-    cfg = read_config(root)
     if cfg["mode"] == "template":
         print("TEMPLATE ONLY: application checks NOT_RUN; not a completion/release verdict.")
         return 0 if ci and not release else 2

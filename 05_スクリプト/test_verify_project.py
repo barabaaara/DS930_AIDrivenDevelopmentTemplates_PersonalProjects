@@ -53,6 +53,38 @@ class PersonalHarnessTests(unittest.TestCase):
             self.assertEqual(run(self.root, ci=True), 1)
             p.unlink()
 
+    def test_checks_run_from_one_validated_snapshot(self):
+        self.activate()
+        with patch("verify_project.read_config", return_value=self.cfg) as read, \
+                patch("verify_project.subprocess.run", return_value=CompletedProcess([], 0)) as command:
+            self.assertEqual(run(self.root, release=True), 0)
+            read.assert_called_once_with(self.root)
+            self.assertEqual(command.call_count, len(REQUIRED_CHECKS))
+
+    def test_template_checks_all_locations(self):
+        for name in ("src/app.py", "tests/test_sample.py", "client/package.json",
+                     "MyApp.sln", "nested/CMakeLists.txt", "Dockerfile", "05_スクリプト/other.py"):
+            with self.subTest(name=name):
+                target = self.root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("fixture", encoding="utf-8")
+                try:
+                    self.assertEqual(run(self.root, ci=True), 1)
+                finally:
+                    target.unlink()
+
+    def test_template_accepts_documentation(self):
+        (self.root / "memo.md").write_text("draft", encoding="utf-8")
+        self.assertEqual(run(self.root, ci=True), 0)
+
+    def test_active_accepts_other_layout_and_runs_checks(self):
+        self.activate()
+        (self.root / "src").mkdir()
+        (self.root / "src/app.py").write_text("fixture", encoding="utf-8")
+        with patch("verify_project.subprocess.run", return_value=CompletedProcess([], 0)) as mock:
+            self.assertEqual(run(self.root, ci=True), 0)
+            self.assertEqual(mock.call_count, len(REQUIRED_CHECKS))
+
     def test_active_missing_commands_rejected(self):
         self.cfg["mode"] = "active"
         self.save()
@@ -60,22 +92,31 @@ class PersonalHarnessTests(unittest.TestCase):
 
     def test_local_approved_na(self):
         self.activate()
-        self.waive("sast")
+        self.waive("typecheck")
         with patch("verify_project.subprocess.run", return_value=CompletedProcess([], 0)) as mock:
             self.assertEqual(run(self.root), 0)
             self.assertEqual(mock.call_count, len(REQUIRED_CHECKS)-1)
 
     def test_public_na_rejected(self):
         self.activate()
-        self.waive("sast")
+        self.waive("dependency_scan")
         with patch("verify_project.subprocess.run") as mock:
             self.assertEqual(run(self.root, release=True), 1)
             mock.assert_not_called()
 
-    def test_test_check_not_waivable(self):
+    def test_minimum_checks_cannot_be_waived(self):
         self.activate()
-        self.waive("test")
-        self.assertTrue(validate_config(self.cfg))
+        for name in ("test", "secret_scan", "sast"):
+            with self.subTest(name=name):
+                original = self.cfg["checks"][name].copy()
+                self.waive(name)
+                self.assertTrue(validate_config(self.cfg))
+                with patch("verify_project.subprocess.run") as mock:
+                    self.assertEqual(run(self.root), 1)
+                    self.assertEqual(run(self.root, ci=True), 1)
+                    self.assertEqual(run(self.root, release=True), 1)
+                    mock.assert_not_called()
+                self.cfg["checks"][name] = original
 
     def test_active_checks_pass_in_unicode_path(self):
         self.activate()
